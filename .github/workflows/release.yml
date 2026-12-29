@@ -1,0 +1,63 @@
+# Builds, signs and checks a new version of Pocket Whisper on a Mac at GitHub, and leaves it here as a draft that only the two of us see. Amartya presses Publish.
+# This file is kept in the private repo pocketwhisper-mac (cloud/release.yml). It runs in the public repo pocketwhisper-app (.github/workflows/release.yml), because Macs are free there.
+#   gh workflow run release.yml -R iamartyaa/pocketwhisper-app                 the real one
+#   gh workflow run release.yml -R iamartyaa/pocketwhisper-app -f kind=test    a test build without the Apple keys
+# The keys are secrets of this repo, and only the step that needs one sees it. Everybody can read the log, so what the build says goes into a file, and only its last word is shown.
+name: release
+on:
+  workflow_dispatch:
+    inputs:
+      kind: { type: choice, options: [release, test], default: release }
+permissions: { contents: write }
+concurrency: release
+jobs:
+  mac:
+    runs-on: xcode-27
+    timeout-minutes: 90
+    defaults: { run: { working-directory: desktop } }
+    env: { GH_TOKEN: "${{ github.token }}", R: iamartyaa/pocketwhisper-app }
+    steps:
+      - uses: actions/checkout@v4
+        with: { repository: iamartyaa/pocketwhisper-mac, ssh-key: "${{ secrets.CODE_KEY }}", persist-credentials: false }
+      - run: (cd .. && sh setup.sh)
+      - name: Test build
+        if: inputs.kind == 'test'
+        env: { TRY: 1 }
+        run: |
+          L="$RUNNER_TEMP/log"; { sh build.sh open && sh dmg.sh open; } > "$L" 2>&1 || { grep STOPPED "$L"; echo "the build failed"; exit 1; }
+          A="build/try/Pocket Whisper.app/Contents/MacOS/Pocket Whisper"; mkdir "$RUNNER_TEMP/say" "$RUNNER_TEMP/plan"
+          DICTATION_FILES="$RUNNER_TEMP/say" "$A" --say "um can you ask Maya if the demo is on Monday, no, Tuesday at 3" > "$RUNNER_TEMP/said" 2>&1 || true; grep "Can you ask Maya if the demo is on Tuesday at 3?" "$RUNNER_TEMP/said"
+          python3 shop.py 8899 2>/dev/null & sleep 2; DICTATION_SHOP=http://127.0.0.1:8899 DICTATION_FILES="$RUNNER_TEMP/plan" "$A" --plan > "$RUNNER_TEMP/p" 2>&1 || { tail -1 "$RUNNER_TEMP/p"; exit 1; }; echo "plan: $(grep -c ^right "$RUNNER_TEMP/p") right"
+          echo ZXZlcnlib2R5IGtub3dzIHRoaXMgdGVzdCBrZXkgMjY= > "$RUNNER_TEMP/key"  # the test key from tests/update.sh, no secret
+          SECRET="$RUNNER_TEMP/key" sh release.sh feed "build/try/Pocket Whisper.dmg" notes/1.5.md "$RUNNER_TEMP/feed" "https://example.com/"
+      - name: The keys
+        if: inputs.kind == 'release'
+        env:
+          CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          CERT_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          TEAM: ${{ secrets.APPLE_TEAM_ID }}
+          APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          UPDATE_KEY: ${{ secrets.UPDATE_KEY }}
+        run: |
+          for x in CERT CERT_PASSWORD APPLE_ID TEAM APP_PASSWORD UPDATE_KEY; do [ -n "${!x}" ] || { echo "STOPPED: a secret is missing ($x). See AGENTS.md, part C."; exit 1; }; done
+          umask 077; K="$RUNNER_TEMP/keys.keychain-db"; P=$(uuidgen)
+          security create-keychain -p "$P" "$K"; security set-keychain-settings -lut 21600 "$K"; security unlock-keychain -p "$P" "$K"
+          printf %s "$CERT" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -P "$CERT_PASSWORD" -T /usr/bin/codesign -f pkcs12 -k "$K"; rm "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$P" "$K" > /dev/null
+          security list-keychains -d user -s "$K" login.keychain-db
+          xcrun notarytool store-credentials pocket-whisper --apple-id "$APPLE_ID" --team-id "$TEAM" --password "$APP_PASSWORD" --keychain "$K" > /dev/null || { echo "STOPPED: Apple does not take the login. Is the app-specific password still there, and did the owner accept Apple's new terms?"; exit 1; }
+          printf %s "$UPDATE_KEY" > "$RUNNER_TEMP/update-key"
+      - name: Build, sign, ask Apple, make the draft
+        if: inputs.kind == 'release'
+        env: { NOTARY: pocket-whisper, NOTARY_WAIT: 45m }
+        run: |
+          export NOTARY_KEYCHAIN="$RUNNER_TEMP/keys.keychain-db" SECRET="$RUNNER_TEMP/update-key"
+          V=$(sed -n 's/.*"CFBundleShortVersionString \([0-9.]*\)".*/\1/p' build.sh)
+          ! gh release view "v$V" -R "$R" > /dev/null 2>&1 || { echo "STOPPED: $V is there already, online or as a draft. Raise both numbers in build.sh, or delete the draft"; exit 1; }
+          SIGN=$(security find-identity -v -p codesigning "$NOTARY_KEYCHAIN" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -1); export SIGN
+          [ -n "$SIGN" ] || { echo "STOPPED: the secret has no valid Developer ID Application certificate. Has it run out?"; exit 1; }
+          sh old.sh; L="$RUNNER_TEMP/log"; sh release.sh > "$L" 2>&1 || { grep -E "STOPPED|statusSummary|\"message\"" "$L"; echo "nothing was uploaded"; exit 1; }
+          gh release create "v$V" "releases/$V"/* -R "$R" --title "Pocket Whisper $V" --notes-file "notes/$V.md" --draft > /dev/null
+          echo "$V is a draft at https://github.com/$R/releases"; shasum -a 256 "releases/$V/Pocket-Whisper.dmg"
